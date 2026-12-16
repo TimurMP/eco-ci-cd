@@ -7,17 +7,17 @@ folder containing config.json and the inputs required by the selected mode.
 Only the report/ subdirectory is safe to collect as a CI artifact.
 """
 
-import argparse
-import base64
-import hashlib
 import json
-import os
-from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
-import time
+from argparse import ArgumentParser
+from base64 import b64decode
+from hashlib import sha256
+from os import umask
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
 
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 REFERENCE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9./_:@-]*")
@@ -40,12 +40,12 @@ class SeedImages:
         self.config = json.loads((self.work / "config.json").read_text())
         self.registry = self.config["registry"]
         self.endpoint = self.config["endpoint"]
-        self.started = time.monotonic()
+        self.started = monotonic()
         self.deadline = self.started + int(budget)
         (self.work / "report").mkdir(exist_ok=True)
 
     def run(self, args, operation, timeout=600):
-        remaining = self.deadline - time.monotonic()
+        remaining = self.deadline - monotonic()
         if remaining <= 0:
             raise MirrorError("Mirror execution budget exhausted before " + operation)
         try:
@@ -75,7 +75,7 @@ class SeedImages:
                                *args, "-o", "json"], "Read hub configuration", 90))
 
     def sha(self, raw):
-        return "sha256:" + hashlib.sha256(raw).hexdigest()
+        return "sha256:" + sha256(raw).hexdigest()
 
     def split(self, ref):
         if not REFERENCE.fullmatch(ref) or "/" not in ref or ".." in ref:
@@ -169,7 +169,7 @@ class SeedImages:
 
     def prepare(self):
         secret = self.oc("-n", "openshift-config", "get", "secret", "pull-secret")
-        auths = json.loads(base64.b64decode(secret["data"][".dockerconfigjson"], validate=True))["auths"]
+        auths = json.loads(b64decode(secret["data"][".dockerconfigjson"], validate=True))["auths"]
         entry = auths[self.registry]
         # Export only this registry credential, never the full hub pull secret.
         self.write("auth.json", {"auths": {self.registry: entry}})
@@ -194,7 +194,7 @@ class SeedImages:
             raise MirrorError("Seed version does not match the recorded OpenShift version")
         # Retain the seed for later replacement preinstall even if its public tag moves.
         self.copy(pinned_seed, self.registry + "/ibu/seed:ibi-" + seed_digest[7:], "auth.json")
-        with tempfile.TemporaryDirectory(prefix="inventory-", dir=self.work) as scratch:
+        with TemporaryDirectory(prefix="inventory-", dir=self.work) as scratch:
             self.run(["oc", "image", "extract", pinned_seed, "--registry-config=" + str(self.work / "auth.json"),
                  "--insecure=true", "--path=/containers.list:" + scratch], "Extract seed inventory", 1800)
             refs = list(dict.fromkeys(line.strip() for line in
@@ -264,7 +264,7 @@ class SeedImages:
                     self.check(remote_repo + ":" + item["catalog_tag"], item["digest"], "target-auth.json")
                 results.append({"reference": item["reference"], "status": "copied"})
                 print("Copied %d/%d images (%ds)" %
-                      (index, len(plan["images"]), time.monotonic() - self.started), flush=True)
+                      (index, len(plan["images"]), monotonic() - self.started), flush=True)
             self.copy(self.registry + "/ibu/seed@" + seed_digest,
                  self.endpoint + "/ibu/seed:ibi-" + seed_digest[7:], "target-auth.json")
             self.check(self.endpoint + "/ibu/seed:" + self.config["tag"], seed_digest, "target-auth.json")
@@ -284,14 +284,14 @@ class SeedImages:
                 self.check(item["target"], item["digest"])
                 if item["catalog_tag"]:
                     self.check(item["target"].split("@", 1)[0] + ":" + item["catalog_tag"], item["digest"])
-                with tempfile.TemporaryDirectory(prefix="image-", dir=self.work) as scratch:
+                with TemporaryDirectory(prefix="image-", dir=self.work) as scratch:
                     self.run(["skopeo", "--override-os", "linux", "--override-arch", "amd64", "copy",
                          "--retry-times", "2", "--authfile", str(self.work / "auth.json"),
                          "--src-tls-verify=false", "docker://" + item["target"], "dir:" + scratch],
                         "Pull target blobs for " + item["reference"], 600)
                 results.append({"reference": item["reference"], "status": "passed"})
                 print("Verified %d/%d images (%ds)" %
-                      (index, len(plan["images"]), time.monotonic() - self.started), flush=True)
+                      (index, len(plan["images"]), monotonic() - self.started), flush=True)
         finally:
             self.write("verify-results.json", results)
         self.write("verified.json", {"seed_digest": plan["seed_digest"], "version": plan["version"],
@@ -301,13 +301,13 @@ class SeedImages:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("prepare", "plan", "transfer", "verify"))
     parser.add_argument("directory")
     parser.add_argument("kubeconfig")
     parser.add_argument("budget", type=int)
     args = parser.parse_args(argv)
-    previous_umask = os.umask(0o077)
+    previous_umask = umask(0o077)
     work = Path(args.directory)
     try:
         (work / "report").mkdir(exist_ok=True)
@@ -338,7 +338,7 @@ def main(argv=None):
         print(message, file=sys.stderr)
         return 1
     finally:
-        os.umask(previous_umask)
+        umask(previous_umask)
 
 
 if __name__ == "__main__":
